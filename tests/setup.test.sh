@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# The suite reports a `[[ ... ]]` test through the $? on the next line on purpose, which
+# newer shellcheck releases flag as SC2319 (the one in CI does not).
+# shellcheck disable=SC2319
 # Structural tests for setup.sh and the dotfiles it ships.
 #
 # These are not behavioural tests of the wizard: it is interactive and writes to $HOME,
@@ -68,7 +71,7 @@ done
 for dir in "$REPO"/*/; do
     platform="$(basename "$dir")"
     [[ -f "$dir/.zshrc" ]] || continue
-    printf '%s\n' "${PLATFORMS_KEYS[@]}" | grep -qx "$platform"
+    grep -qx "$platform" <<< "$(printf '%s\n' "${PLATFORMS_KEYS[@]}")"
     report "$platform/.zshrc exists but setup.sh offers no $platform platform, so nothing checks it" $?
 done
 
@@ -86,7 +89,7 @@ for platform in "${PLATFORMS_KEYS[@]}"; do
 done
 
 # ── T2: browser-pick is deployed by the installer, not only committed ───────────
-printf '%s\n' "${DOTFILES_UBUNTU_WSL[@]}" | grep -q '^\.local/bin/browser-pick:'
+grep -q '^\.local/bin/browser-pick:' <<< "$(printf '%s\n' "${DOTFILES_UBUNTU_WSL[@]}")"
 report "DOTFILES_UBUNTU_WSL has no entry for .local/bin/browser-pick (script is committed but never installed)" $?
 
 [[ -x "$REPO/ubuntu-wsl/.local/bin/browser-pick" ]]
@@ -114,8 +117,10 @@ for platform in "${PLATFORMS_KEYS[@]}"; do
         ko "$platform/.zshrc is missing, so it cannot be checked for hardcoded paths"
         continue
     fi
-    ! grep -qE '/home/[a-z_][a-z0-9_-]*' "$candidate"
-    report "$platform/.zshrc hardcodes an absolute /home path; this repo is public, use \$HOME" $?
+    # /Users/<name> is the macOS home; /mnt/c/Users/<name> (a Windows home seen from WSL)
+    # is just as personal, so it is not excluded.
+    ! grep -qE '/home/[a-z_][a-z0-9_-]*|/Users/[A-Za-z_][A-Za-z0-9_.-]*' "$candidate"
+    report "$platform/.zshrc hardcodes an absolute /home or /Users path; this repo is public, use \$HOME" $?
 done
 
 # ── T6: browser-pick asks only where there is a terminal to ask on ────────────────
@@ -142,26 +147,32 @@ wait_for_file() {
     return 1
 }
 
-# No controlling terminal: open the default straight away, quietly.
-noterm_err="$(setsid env BROWSER_PICK_BRAVE="$sandbox/brave-stub" BROWSER_PICK_TIMEOUT=1 \
-    "$bp" https://example.com/noterm 2>&1 >/dev/null < /dev/null)"
+# setsid and `script -qec` are util-linux: on macOS (no WSL there, so no browser-pick
+# either) the T6 cases are skipped rather than failed.
+if command -v setsid >/dev/null 2>&1; then
+    # No controlling terminal: open the default straight away, quietly.
+    noterm_err="$(setsid env BROWSER_PICK_BRAVE="$sandbox/brave-stub" BROWSER_PICK_TIMEOUT=1 \
+        "$bp" https://example.com/noterm 2>&1 >/dev/null < /dev/null)"
 
-wait_for_file "$sandbox/brave-calls"
-report "browser-pick with no controlling terminal never reached the browser" $?
+    wait_for_file "$sandbox/brave-calls"
+    report "browser-pick with no controlling terminal never reached the browser" $?
 
-grep -q 'https://example.com/noterm' "$sandbox/brave-calls" 2>/dev/null
-report "browser-pick with no controlling terminal did not pass the URL through" $?
+    grep -q 'https://example.com/noterm' "$sandbox/brave-calls" 2>/dev/null
+    report "browser-pick with no controlling terminal did not pass the URL through" $?
 
-[[ -z "$noterm_err" ]]
-report "browser-pick with no controlling terminal wrote to stderr: $noterm_err" $?
+    [[ -z "$noterm_err" ]]
+    report "browser-pick with no controlling terminal wrote to stderr: $noterm_err" $?
 
-# A terminal is attached but stdin is redirected, which is how gh calls it: still ask.
-if command -v script >/dev/null 2>&1; then
-    out="$(printf '' | script -qec "env BROWSER_PICK_BRAVE='$sandbox/brave-stub' BROWSER_PICK_TIMEOUT=1 '$bp' https://example.com/tty < /dev/null" /dev/null 2>&1)"
-    grep -q 'Open in:' <<< "$out"
-    report "browser-pick skipped the prompt although a terminal was attached (stdin redirected is the gh case)" $?
+    # A terminal is attached but stdin is redirected, which is how gh calls it: still ask.
+    if command -v script >/dev/null 2>&1; then
+        out="$(printf '' | script -qec "env BROWSER_PICK_BRAVE='$sandbox/brave-stub' BROWSER_PICK_TIMEOUT=1 '$bp' https://example.com/tty < /dev/null" /dev/null 2>&1)"
+        grep -q 'Open in:' <<< "$out"
+        report "browser-pick skipped the prompt although a terminal was attached (stdin redirected is the gh case)" $?
+    else
+        printf 'SKIP: script(1) not installed, cannot test the pty case\n'
+    fi
 else
-    printf 'SKIP: script(1) not installed, cannot test the pty case\n'
+    printf 'SKIP: setsid not installed (util-linux), cannot test browser-pick\n'
 fi
 
 # ── T5: shellcheck stays clean at warning severity ──────────────────────────────
@@ -191,6 +202,8 @@ fi
 if [[ ${#lua_cmd[@]} -gt 0 ]]; then
     out="$("${lua_cmd[@]}" "$REPO/tests/wezterm-keys.test.lua" "$REPO/ubuntu-wsl/.config/wezterm/wezterm.lua" 2>&1)"
     report "ubuntu-wsl wezterm.lua keys help: $out" $?
+    out="$("${lua_cmd[@]}" "$REPO/tests/wezterm-keys.test.lua" "$REPO/macos/.config/wezterm/wezterm.lua" macos 2>&1)"
+    report "macos wezterm.lua keys help: $out" $?
 else
     printf 'SKIP: no Lua interpreter, cannot load wezterm.lua\n'
 fi

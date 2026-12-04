@@ -43,3 +43,20 @@ jobs:
           command -v python3
       - name: tests/setup.test.sh
         run: bash tests/setup.test.sh
+
+  macos:
+    name: macOS profile (bash 3.2 re-exec, Homebrew bash, WezTerm config)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Homebrew bash, lua and shellcheck
+        # The suite needs bash 4.3+ (namerefs), like setup.sh itself; macOS ships 3.2.
+        run: brew install bash lua shellcheck
+      - name: setup.sh re-runs itself under Homebrew bash when started by /bin/bash 3.2
+        run: /bin/bash ./setup.sh help | grep -q macos
+      - name: tests/setup.test.sh
+        # setsid and util-linux script are missing here, so the browser-pick cases SKIP;
+        # they run in the Linux job.
+        run: |
+          "$(brew --prefix)/bin/bash" tests/setup.test.sh
