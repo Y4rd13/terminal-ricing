@@ -1,4 +1,5 @@
--- Behavioural test for the keys help in ubuntu-wsl/.config/wezterm/wezterm.lua.
+-- Behavioural test for the keys help in ubuntu-wsl/.config/wezterm/wezterm.lua and its
+-- macOS port, macos/.config/wezterm/wezterm.lua (pass `macos` as the second argument).
 --
 -- The config is loaded against a stub of the `wezterm` module, so the real bindings,
 -- the real help and the real click handler run; only the GUI calls are recorded instead
@@ -7,10 +8,15 @@
 -- a WezTerm entry runs that binding, and Enter on a tmux or zsh entry does nothing. The
 -- help is English by default and fully translated to Spanish (HELP_LANG = 'es').
 --
--- Run: lua5.4 tests/wezterm-keys.test.lua <path-to-wezterm.lua>   (or: nvim -l ...)
+-- Run: lua5.4 tests/wezterm-keys.test.lua <path-to-wezterm.lua> [wsl|macos]   (or: nvim -l ...)
+-- The platform only changes how the links handler reaches the shell: through wsl.exe on
+-- WSL, directly (absolute paths, no shell) on macOS. Everything else is checked the same.
 -- Prints one FAIL line per broken check and ends with "N passed" or "N passed, M failed".
 
-local config_path = assert(arg[1], 'usage: wezterm-keys.test.lua <wezterm.lua>')
+local config_path = assert(arg[1], 'usage: wezterm-keys.test.lua <wezterm.lua> [wsl|macos]')
+local PLATFORM = arg[2] or 'wsl'
+assert(PLATFORM == 'wsl' or PLATFORM == 'macos', 'platform must be wsl or macos')
+local MACOS = PLATFORM == 'macos'
 
 local handlers = {}
 local plugin_loaded, before_plugin = false, {}
@@ -796,6 +802,15 @@ do
   local function answer(remote, existing)
     child_calls, opened = {}, {}
     child_answer = function(argv)
+      if MACOS then
+        -- No shell in between: git -C <dir> ... and /bin/test -f <path>, by absolute path.
+        if argv[1] == '/usr/bin/git' then
+          if remote then return true, remote .. '\n', '' end
+          return false, '', 'fatal: not a git repository'
+        end
+        if argv[1] == '/bin/test' then return (existing or {})[argv[3]] == true, '', '' end
+        return false, '', ''
+      end
       local i = 1
       -- --exec, never --: after -- wsl.exe hands the line to the Linux shell, which expands it.
       while argv[i] and argv[i] ~= '--exec' do i = i + 1 end
@@ -809,7 +824,8 @@ do
   end
   local function link_pane(cwd)
     local p = { splits = {} }
-    function p:get_current_working_dir() return cwd and { file_path = '/wsl.localhost/Ubuntu' .. cwd } or nil end
+    local prefix = MACOS and '' or '/wsl.localhost/Ubuntu'
+    function p:get_current_working_dir() return cwd and { file_path = prefix .. cwd } or nil end
     function p:split(args) table.insert(self.splits, args); return {} end
     function p:pane_id() return 1 end
     return p
@@ -832,8 +848,13 @@ do
     end
     answer('https://github.com/o/r.git')
     handlers['open-uri'](toast_window(), link_pane('/home/me/my proj'), 'ghref:3')
-    check(child_calls[1] and child_calls[1][4] == '--cd' and child_calls[1][5] == '/home/me/my proj',
-      'git did not run in the pane folder')
+    if MACOS then
+      check(child_calls[1] and child_calls[1][2] == '-C' and child_calls[1][3] == '/home/me/my proj',
+        'git did not run in the pane folder')
+    else
+      check(child_calls[1] and child_calls[1][4] == '--cd' and child_calls[1][5] == '/home/me/my proj',
+        'git did not run in the pane folder')
+    end
 
     for _, case in ipairs({
       { 'https://gitlab.com/o/r.git', '/home/me/proj', 'a GitLab remote' },
@@ -856,9 +877,15 @@ do
     local ret, w, p = edit("{ editor = 'nvim' }", 'edit:src/app.ts:42', '/home/me/proj', { ['/home/me/proj/src/app.ts'] = true })
     local s = p.splits[1]
     check(ret == false and #p.splits == 1 and s.direction == 'Right', 'nvim: file:line did not split to the right')
-    check(s and s.domain and s.domain.DomainName == 'WSL:Ubuntu', 'the editor split is not in the WSL domain')
-    check(s and s.args[1] == 'bash' and s.args[2] == '-lc' and s.args[3] == "exec nvim +42 '/home/me/proj/src/app.ts'",
-      'nvim: wrong command ' .. tostring(s and s.args[3]))
+    if MACOS then
+      check(s and s.domain == nil, 'the editor split names a domain; on macOS it is the local one')
+      check(s and s.args[1] == '/bin/zsh' and s.args[2] == '-lc' and s.args[3] == "exec nvim +42 '/home/me/proj/src/app.ts'",
+        'nvim: wrong command ' .. tostring(s and s.args[3]))
+    else
+      check(s and s.domain and s.domain.DomainName == 'WSL:Ubuntu', 'the editor split is not in the WSL domain')
+      check(s and s.args[1] == 'bash' and s.args[2] == '-lc' and s.args[3] == "exec nvim +42 '/home/me/proj/src/app.ts'",
+        'nvim: wrong command ' .. tostring(s and s.args[3]))
+    end
     ret, w, p = edit("{ editor = 'micro' }", 'edit:./a/b.py:7:3', '/home/me/proj', { ['/home/me/proj/a/b.py'] = true })
     check(p.splits[1] and p.splits[1].args[3] == "exec micro +7 '/home/me/proj/a/b.py'",
       'micro: wrong command ' .. tostring(p.splits[1] and p.splits[1].args[3]))
@@ -866,9 +893,15 @@ do
     local last = child_calls[#child_calls]
     -- code is only on the PATH the shell builds, so it runs through sh -c with the path as
     -- a positional argument, which sh never parses.
-    check(ret == false and #p.splits == 0 and last and last[4] == '--exec' and last[5] == 'sh'
-      and last[7] == 'exec code -g "$1"' and last[9] == '/etc/x.conf:9',
-      'code: file:line did not run code -g /etc/x.conf:9 through sh -c')
+    if MACOS then
+      check(ret == false and #p.splits == 0 and last and last[1] == '/bin/zsh' and last[2] == '-lc'
+        and last[3] == 'exec code -g "$1"' and last[5] == '/etc/x.conf:9',
+        'code: file:line did not run code -g /etc/x.conf:9 through zsh -lc')
+    else
+      check(ret == false and #p.splits == 0 and last and last[4] == '--exec' and last[5] == 'sh'
+        and last[7] == 'exec code -g "$1"' and last[9] == '/etc/x.conf:9',
+        'code: file:line did not run code -g /etc/x.conf:9 through sh -c')
+    end
     for _, literal in ipairs({ '{}', "{ editor = 'vim' }", "{ editor = { 'code' } }" }) do
       ret, w, p = edit(literal, 'edit:a.lua:1', '/p', { ['/p/a.lua'] = true })
       check(p.splits[1] and p.splits[1].args[3]:find('^exec nvim ') ~= nil,

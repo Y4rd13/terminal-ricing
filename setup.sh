@@ -1,4 +1,19 @@
 #!/usr/bin/env bash
+
+# macOS ships bash 3.2, and the wizard needs 4.3+ (associative arrays, namerefs, mapfile).
+# Re-run under Homebrew's bash when it is there; otherwise say how to get it. This runs
+# before `set -u`, which bash 3.2 trips over when "$@" is empty.
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3) )); then
+    if [[ -z "${TERMINAL_RICING_REEXEC:-}" ]]; then
+        for _bash in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+            [[ -x "$_bash" ]] && TERMINAL_RICING_REEXEC=1 exec "$_bash" "$0" "$@"
+        done
+    fi
+    echo "setup.sh needs bash 4.3 or newer (this is ${BASH_VERSION})." >&2
+    echo "On macOS: brew install bash, then run ./setup.sh again." >&2
+    exit 1
+fi
+
 set -euo pipefail
 
 # ── Constants & colors ──────────────────────────────────────────
@@ -27,6 +42,7 @@ PLATFORMS=(
     "ubuntu-wsl:Ubuntu on WSL2:WSL + WezTerm (Windows side) + ZSH + P10K"
     "linux:Native Linux:Kali/Ubuntu/Debian + WezTerm + ZSH + Starship"
     "arch:Arch / CachyOS:Arch-based + WezTerm + ZSH + Starship (pacman)"
+    "macos:macOS:Homebrew + WezTerm + ZSH + P10K (same look as ubuntu-wsl)"
 )
 
 # ── Dotfiles per platform ───────────────────────────────────────
@@ -64,6 +80,19 @@ DOTFILES_ARCH=(
     ".config/fastfetch/config.jsonc:~/.config/fastfetch/config.jsonc:Fastfetch display config:fastfetch"
     ".config/starship.toml:~/.config/starship.toml:Starship prompt theme:starship"
     ".config/wezterm/wezterm.lua:~/.config/wezterm/wezterm.lua:WezTerm terminal config:wezterm"
+)
+
+# macOS ships the ubuntu-wsl setup (P10K, the full WezTerm config) without the WSL parts:
+# WezTerm runs natively, so there is no browser-pick and no Windows-side settings file.
+DOTFILES_MACOS=(
+    ".zshrc:~/.zshrc:ZSH config (Homebrew, aliases, plugins, p10k):zsh"
+    ".zprofile:~/.zprofile:ZSH profile (Homebrew PATH, fastfetch on startup):zsh"
+    ".p10k.zsh:~/.p10k.zsh:PowerLevel10k theme config:zsh"
+    ".ripgreprc:~/.ripgreprc:Ripgrep defaults (smart-case, colors):rg"
+    ".tmux.conf:~/.tmux.conf:Tmux config (prefix Ctrl+a, TPM plugins):tmux"
+    ".config/btop/btop.conf:~/.config/btop/btop.conf:Btop system monitor config:btop"
+    ".config/fastfetch/config.jsonc:~/.config/fastfetch/config.jsonc:Fastfetch display config:fastfetch"
+    ".config/wezterm/wezterm.lua:~/.config/wezterm/wezterm.lua:WezTerm terminal config:"
 )
 
 # ── Tools to install ────────────────────────────────────────────
@@ -140,6 +169,39 @@ ARCH_COMPONENTS=(
     "lazyvim:Neovim IDE config:~/.config/nvim:git clone https://github.com/LazyVim/starter ~/.config/nvim && rm -rf ~/.config/nvim/.git"
 )
 
+# ── macOS: Homebrew ─────────────────────────────────────────────
+# Format: "name:description:check_cmd:install_cmd" (name == brew formula or cask). No sudo.
+# Installed state comes from `brew list`, read once (see check_brew_tool).
+
+BREW_TOOLS=(
+    "eza:Modern ls replacement:eza:brew install eza"
+    "fzf:Fuzzy finder:fzf:brew install fzf"
+    "ripgrep:Fast grep (rg):rg:brew install ripgrep"
+    "fd:Fast find:fd:brew install fd"
+    "bat:cat with syntax highlighting:bat:brew install bat"
+    "tmux:Terminal multiplexer:tmux:brew install tmux"
+    "btop:System monitor:btop:brew install btop"
+    "micro:Terminal text editor:micro:brew install micro"
+    "zsh-autosuggestions:ZSH plugin::brew install zsh-autosuggestions"
+    "zsh-syntax-highlighting:ZSH plugin::brew install zsh-syntax-highlighting"
+)
+
+BREW_EXTRA=(
+    "fastfetch:System info display:fastfetch:brew install fastfetch"
+    "zoxide:Smart cd:zoxide:brew install zoxide"
+    "neovim:Text editor/IDE:nvim:brew install neovim"
+    "wezterm:Terminal emulator (app):wezterm:brew install --cask wezterm"
+    "font-jetbrains-mono-nerd-font:JetBrains Mono Nerd Font::brew install --cask font-jetbrains-mono-nerd-font"
+)
+
+# PowerLevel10k goes to ~/powerlevel10k like on ubuntu-wsl, so the .zshrc is the same.
+# shellcheck disable=SC2034  # used by name via prompt_multi_select / nameref dispatch
+MACOS_COMPONENTS=(
+    "powerlevel10k:Prompt theme:~/powerlevel10k:git clone --depth=1 https://github.com/romkatv/powerlevel10k.git ~/powerlevel10k"
+    "tpm:Tmux plugin manager:~/.tmux/plugins/tpm:git clone https://github.com/tmux-plugins/tpm ~/.tmux/plugins/tpm"
+    "lazyvim:Neovim IDE config:~/.config/nvim:git clone https://github.com/LazyVim/starter ~/.config/nvim && rm -rf ~/.config/nvim/.git"
+)
+
 # ── User selections ─────────────────────────────────────────────
 
 SELECTED_PLATFORM=""
@@ -153,6 +215,10 @@ declare -A SEL_GIT_COMPONENTS=()
 declare -A SEL_PACMAN_TOOLS=()
 declare -A SEL_PACMAN_EXTRA=()
 declare -A SEL_ARCH_COMPONENTS=()
+declare -A SEL_BREW_TOOLS=()
+declare -A SEL_BREW_EXTRA=()
+declare -A SEL_MACOS_COMPONENTS=()
+BREW_INSTALLED=""
 SEL_SET_ZSH_DEFAULT=0
 SEL_LINK_EDITOR=""
 SEL_JIRA_URL=""
@@ -495,6 +561,23 @@ check_pacman_tool() {
     { pacman -Qq "$key" || pacman -Qqg "$key"; } &>/dev/null && echo "installed" || echo ""
 }
 
+# Formulae and casks Homebrew already has, one per line; `brew list` is slow, so once.
+brew_installed() {
+    if [[ -z "$BREW_INSTALLED" ]] && command -v brew &>/dev/null; then
+        BREW_INSTALLED="$(brew list -1 --formula 2>/dev/null; brew list -1 --cask 2>/dev/null)"
+    fi
+    printf '%s\n' "$BREW_INSTALLED"
+}
+
+check_brew_tool() {
+    local key="$1"
+    local entry="$2"
+    IFS=':' read -r _ _ check_cmd _ <<< "$entry"
+    if grep -qxF "$key" <<< "$(brew_installed)"; then echo "installed"; return; fi
+    # Installed some other way (a .app, a script): still counts.
+    [[ -n "$check_cmd" ]] && command -v "$check_cmd" &>/dev/null && echo "installed" || echo ""
+}
+
 # Populate the nameref array with the selected platform's dotfiles.
 get_platform_dotfiles() {
     local -n _out=$1
@@ -502,6 +585,7 @@ get_platform_dotfiles() {
         ubuntu-wsl) _out=("${DOTFILES_UBUNTU_WSL[@]}") ;;
         linux)      _out=("${DOTFILES_LINUX[@]}") ;;
         arch)       _out=("${DOTFILES_ARCH[@]}") ;;
+        macos)      _out=("${DOTFILES_MACOS[@]}") ;;
     esac
 }
 
@@ -588,9 +672,9 @@ deploy_dotfile() {
     fi
 }
 
-# ── WezTerm links (ubuntu-wsl) ──────────────────────────────────
-# WezTerm runs on Windows and reads %USERPROFILE%\.wezterm-settings.json, the same file
-# its Settings page writes. The editor for file:line links and the Jira site go there,
+# ── WezTerm links (ubuntu-wsl, macos) ───────────────────────────
+# On WSL WezTerm runs on Windows and reads %USERPROFILE%\.wezterm-settings.json; on macOS
+# it reads ~/.wezterm-settings.json. Either way it is the same file its Settings page writes. The editor for file:line links and the Jira site go there,
 # never into wezterm.lua: this repo is public.
 
 detect_link_editors() {
@@ -612,6 +696,10 @@ valid_jira() {
 }
 
 wezterm_settings_file() {
+    if [[ "${SELECTED_PLATFORM:-}" == "macos" ]]; then
+        printf '%s/.wezterm-settings.json\n' "$HOME"
+        return 0
+    fi
     local win_home
     win_home="$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')" || return 1
     [[ -n "$win_home" && "$win_home" != *%* ]] || return 1
@@ -673,6 +761,7 @@ step_platform() {
         1) SELECTED_PLATFORM="ubuntu-wsl"; PLATFORM_DIR="$SCRIPT_DIR/ubuntu-wsl"; PKG_MGR="apt" ;;
         2) SELECTED_PLATFORM="linux"; PLATFORM_DIR="$SCRIPT_DIR/linux"; PKG_MGR="apt" ;;
         3) SELECTED_PLATFORM="arch"; PLATFORM_DIR="$SCRIPT_DIR/arch"; PKG_MGR="pacman" ;;
+        4) SELECTED_PLATFORM="macos"; PLATFORM_DIR="$SCRIPT_DIR/macos"; PKG_MGR="brew" ;;
     esac
 }
 
@@ -742,6 +831,8 @@ step_packages() {
     # Build display array with only uninstalled items highlighted
     if [[ "$PKG_MGR" == "pacman" ]]; then
         prompt_multi_select "PACMAN PACKAGES" PACMAN_TOOLS SEL_PACMAN_TOOLS check_pacman_tool
+    elif [[ "$PKG_MGR" == "brew" ]]; then
+        prompt_multi_select "HOMEBREW PACKAGES" BREW_TOOLS SEL_BREW_TOOLS check_brew_tool
     else
         prompt_multi_select "APT PACKAGES" APT_TOOLS SEL_APT_TOOLS check_apt_tool
     fi
@@ -750,6 +841,8 @@ step_packages() {
 step_extra_tools() {
     if [[ "$PKG_MGR" == "pacman" ]]; then
         prompt_multi_select "EXTRA TOOLS" PACMAN_EXTRA SEL_PACMAN_EXTRA check_pacman_tool
+    elif [[ "$PKG_MGR" == "brew" ]]; then
+        prompt_multi_select "EXTRA TOOLS" BREW_EXTRA SEL_BREW_EXTRA check_brew_tool
     else
         prompt_multi_select "EXTRA TOOLS" EXTRA_TOOLS SEL_EXTRA_TOOLS check_extra_tool
     fi
@@ -758,6 +851,8 @@ step_extra_tools() {
 step_git_components() {
     if [[ "$PKG_MGR" == "pacman" ]]; then
         prompt_multi_select "GIT COMPONENTS" ARCH_COMPONENTS SEL_ARCH_COMPONENTS check_git_component
+    elif [[ "$PKG_MGR" == "brew" ]]; then
+        prompt_multi_select "GIT COMPONENTS" MACOS_COMPONENTS SEL_MACOS_COMPONENTS check_git_component
     else
         prompt_multi_select "GIT COMPONENTS" GIT_COMPONENTS SEL_GIT_COMPONENTS check_git_component
     fi
@@ -776,7 +871,7 @@ step_zsh_default() {
 }
 
 step_links() {
-    [[ "$SELECTED_PLATFORM" == "ubuntu-wsl" ]] || return 0
+    [[ "$SELECTED_PLATFORM" == "ubuntu-wsl" || "$SELECTED_PLATFORM" == "macos" ]] || return 0
     section_header "WEZTERM LINKS"
 
     local editors=()
@@ -842,6 +937,10 @@ step_summary() {
         pkg_label="Pacman packages"; pkg_arr=PACMAN_TOOLS; sel_pkg=SEL_PACMAN_TOOLS
         extra_arr=PACMAN_EXTRA; sel_extra=SEL_PACMAN_EXTRA
         comp_arr=ARCH_COMPONENTS; sel_comp=SEL_ARCH_COMPONENTS
+    elif [[ "$PKG_MGR" == "brew" ]]; then
+        pkg_label="Homebrew packages"; pkg_arr=BREW_TOOLS; sel_pkg=SEL_BREW_TOOLS
+        extra_arr=BREW_EXTRA; sel_extra=SEL_BREW_EXTRA
+        comp_arr=MACOS_COMPONENTS; sel_comp=SEL_MACOS_COMPONENTS
     fi
 
     local -n _sp_arr=$pkg_arr; local -n _sp_sel=$sel_pkg
@@ -911,6 +1010,33 @@ step_execute() {
             # --needed is idempotent; assumes the DB is synced (run pacman -Syu first).
             sudo pacman -S --needed --noconfirm $pac_list && ok "Pacman packages installed" || err "Some pacman packages failed"
         fi
+    elif [[ "$PKG_MGR" == "brew" ]]; then
+        # The entry name is the formula or cask, so no parsing of install_cmd (BSD grep has
+        # no -P). Casks and formulae go in one call each; brew skips what is installed.
+        local formulae=() casks=()
+        for entry in "${BREW_TOOLS[@]}" "${BREW_EXTRA[@]}"; do
+            IFS=':' read -r key _ _ install_cmd <<< "$entry"
+            [[ "${SEL_BREW_TOOLS[$key]:-0}" == "1" || "${SEL_BREW_EXTRA[$key]:-0}" == "1" ]] || continue
+            if [[ -n "$(check_brew_tool "$key" "$entry")" ]]; then
+                dimm "Skipped: ${key} (already installed)"
+            elif [[ "$install_cmd" == *"--cask"* ]]; then
+                casks+=("$key")
+            else
+                formulae+=("$key")
+            fi
+        done
+        if ! command -v brew &>/dev/null && [[ ${#formulae[@]} -gt 0 || ${#casks[@]} -gt 0 ]]; then
+            err "Homebrew not found: install it from https://brew.sh and run setup.sh again"
+        else
+            if [[ ${#formulae[@]} -gt 0 ]]; then
+                info "Installing Homebrew formulae: ${formulae[*]}"
+                brew install "${formulae[@]}" && ok "Formulae installed" || err "Some formulae failed"
+            fi
+            if [[ ${#casks[@]} -gt 0 ]]; then
+                info "Installing Homebrew casks: ${casks[*]}"
+                brew install --cask "${casks[@]}" && ok "Casks installed" || err "Some casks failed"
+            fi
+        fi
     else
         # APT tools
         local apt_list=""
@@ -951,6 +1077,8 @@ step_execute() {
     local comp_arr_name comp_sel_name
     if [[ "$PKG_MGR" == "pacman" ]]; then
         comp_arr_name=ARCH_COMPONENTS; comp_sel_name=SEL_ARCH_COMPONENTS
+    elif [[ "$PKG_MGR" == "brew" ]]; then
+        comp_arr_name=MACOS_COMPONENTS; comp_sel_name=SEL_MACOS_COMPONENTS
     else
         comp_arr_name=GIT_COMPONENTS; comp_sel_name=SEL_GIT_COMPONENTS
     fi
@@ -1028,11 +1156,11 @@ step_post_install() {
     echo -e "  ${CYN}Next steps:${RST}"
     dimm "  1. Restart your terminal (or: source ~/.zshrc)"
 
-    if [[ "${SEL_GIT_COMPONENTS[tpm]:-0}" == "1" || "${SEL_ARCH_COMPONENTS[tpm]:-0}" == "1" ]]; then
+    if [[ "${SEL_GIT_COMPONENTS[tpm]:-0}" == "1" || "${SEL_ARCH_COMPONENTS[tpm]:-0}" == "1" || "${SEL_MACOS_COMPONENTS[tpm]:-0}" == "1" ]]; then
         dimm "  2. In tmux: Ctrl+a then I to install plugins"
     fi
 
-    if [[ "${SEL_GIT_COMPONENTS[lazyvim]:-0}" == "1" || "${SEL_ARCH_COMPONENTS[lazyvim]:-0}" == "1" ]]; then
+    if [[ "${SEL_GIT_COMPONENTS[lazyvim]:-0}" == "1" || "${SEL_ARCH_COMPONENTS[lazyvim]:-0}" == "1" || "${SEL_MACOS_COMPONENTS[lazyvim]:-0}" == "1" ]]; then
         dimm "  3. Run nvim — LazyVim will auto-install plugins"
     fi
 
@@ -1041,6 +1169,13 @@ step_post_install() {
         dimm "  WezTerm config note:"
         dimm "  Copy wezterm.lua to Windows side:"
         dimm "  %USERPROFILE%\\.config\\wezterm\\wezterm.lua"
+    fi
+
+    if [[ "$SELECTED_PLATFORM" == "macos" ]]; then
+        echo ""
+        dimm "  macOS keeps Ctrl+Arrows (Spaces, Mission Control) and Ctrl+Space (input source)"
+        dimm "  for itself. To use the WezTerm panes and leader keys as on Windows, turn those off"
+        dimm "  in System Settings > Keyboard > Keyboard Shortcuts (see macos/README.md)."
     fi
 
     echo ""
@@ -1088,6 +1223,7 @@ cmd_status() {
         "tpm:~/.tmux/plugins/tpm"
         "lazyvim:~/.config/nvim"
         "nerd-fonts:~/.local/share/fonts/JetBrainsMonoNerdFont-Regular.ttf"
+        "nerd-fonts (macOS):~/Library/Fonts/JetBrainsMonoNerdFont-Regular.ttf"
     )
     for c in "${components[@]}"; do
         IFS=':' read -r name path <<< "$c"
@@ -1128,6 +1264,7 @@ cmd_help() {
     echo -e "    ${GRY}ubuntu-wsl${RST}    Ubuntu on WSL2 + WezTerm + ZSH + P10K"
     echo -e "    ${GRY}linux${RST}         Native Linux + WezTerm + ZSH + Starship"
     echo -e "    ${GRY}arch${RST}          Arch / CachyOS + WezTerm + ZSH + Starship (pacman)"
+    echo -e "    ${GRY}macos${RST}         macOS + Homebrew + WezTerm + ZSH + P10K"
     echo ""
 }
 
