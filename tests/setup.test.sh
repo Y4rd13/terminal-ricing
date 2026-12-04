@@ -117,8 +117,10 @@ for platform in "${PLATFORMS_KEYS[@]}"; do
         ko "$platform/.zshrc is missing, so it cannot be checked for hardcoded paths"
         continue
     fi
-    ! grep -qE '/home/[a-z_][a-z0-9_-]*' "$candidate"
-    report "$platform/.zshrc hardcodes an absolute /home path; this repo is public, use \$HOME" $?
+    # /Users/<name> is the macOS home; /mnt/c/Users/<name> (a Windows home seen from WSL)
+    # is just as personal, so it is not excluded.
+    ! grep -qE '/home/[a-z_][a-z0-9_-]*|/Users/[A-Za-z_][A-Za-z0-9_.-]*' "$candidate"
+    report "$platform/.zshrc hardcodes an absolute /home or /Users path; this repo is public, use \$HOME" $?
 done
 
 # ── T6: browser-pick asks only where there is a terminal to ask on ────────────────
