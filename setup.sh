@@ -171,7 +171,8 @@ ARCH_COMPONENTS=(
 
 # ── macOS: Homebrew ─────────────────────────────────────────────
 # Format: "name:description:check_cmd:install_cmd" (name == brew formula or cask). No sudo.
-# Installed state comes from `brew list`, read once (see check_brew_tool).
+# Installed state comes from `brew list`, read once (see load_brew_installed). check_cmd is a
+# command on PATH or, for what is not a command (an app, a font), a path that must exist.
 
 BREW_TOOLS=(
     "eza:Modern ls replacement:eza:brew install eza"
@@ -190,8 +191,8 @@ BREW_EXTRA=(
     "fastfetch:System info display:fastfetch:brew install fastfetch"
     "zoxide:Smart cd:zoxide:brew install zoxide"
     "neovim:Text editor/IDE:nvim:brew install neovim"
-    "wezterm:Terminal emulator (app):wezterm:brew install --cask wezterm"
-    "font-jetbrains-mono-nerd-font:JetBrains Mono Nerd Font::brew install --cask font-jetbrains-mono-nerd-font"
+    "wezterm:Terminal emulator (app):/Applications/WezTerm.app:brew install --cask wezterm"
+    "font-jetbrains-mono-nerd-font:JetBrains Mono Nerd Font:~/Library/Fonts/JetBrainsMonoNerdFont-Regular.ttf:brew install --cask font-jetbrains-mono-nerd-font"
 )
 
 # PowerLevel10k goes to ~/powerlevel10k like on ubuntu-wsl, so the .zshrc is the same.
@@ -219,6 +220,7 @@ declare -A SEL_BREW_TOOLS=()
 declare -A SEL_BREW_EXTRA=()
 declare -A SEL_MACOS_COMPONENTS=()
 BREW_INSTALLED=""
+BREW_LOADED=0
 SEL_SET_ZSH_DEFAULT=0
 SEL_LINK_EDITOR=""
 SEL_JIRA_URL=""
@@ -561,21 +563,31 @@ check_pacman_tool() {
     { pacman -Qq "$key" || pacman -Qqg "$key"; } &>/dev/null && echo "installed" || echo ""
 }
 
-# Formulae and casks Homebrew already has, one per line; `brew list` is slow, so once.
-brew_installed() {
-    if [[ -z "$BREW_INSTALLED" ]] && command -v brew &>/dev/null; then
-        BREW_INSTALLED="$(brew list -1 --formula 2>/dev/null; brew list -1 --cask 2>/dev/null)"
-    fi
-    printf '%s\n' "$BREW_INSTALLED"
+# Formulae and casks Homebrew already has, one per line. `brew list` is slow, and the menus
+# call check_brew_tool in a subshell on every redraw, so a value set there would be lost:
+# load it once in the main shell (step_packages, step_execute) and let the subshells read it.
+load_brew_installed() {
+    [[ "$BREW_LOADED" == "1" ]] && return 0
+    BREW_LOADED=1
+    command -v brew &>/dev/null || return 0
+    BREW_INSTALLED="$(brew list -1 --formula 2>/dev/null; brew list -1 --cask 2>/dev/null)"
 }
 
 check_brew_tool() {
     local key="$1"
     local entry="$2"
-    IFS=':' read -r _ _ check_cmd _ <<< "$entry"
-    if grep -qxF "$key" <<< "$(brew_installed)"; then echo "installed"; return; fi
-    # Installed some other way (a .app, a script): still counts.
-    [[ -n "$check_cmd" ]] && command -v "$check_cmd" &>/dev/null && echo "installed" || echo ""
+    local check
+    IFS=':' read -r _ _ check _ <<< "$entry"
+    load_brew_installed
+    if grep -qxF "$key" <<< "$BREW_INSTALLED"; then echo "installed"; return; fi
+    # Installed some other way still counts, so brew is not asked to overwrite it: a path
+    # (an .app dragged into /Applications, a font copied by hand) must exist, a command
+    # must be on PATH.
+    if [[ "$check" == /* || "$check" == \~/* ]]; then
+        [[ -e "${check/#\~/$HOME}" ]] && echo "installed" || echo ""
+    else
+        [[ -n "$check" ]] && command -v "$check" &>/dev/null && echo "installed" || echo ""
+    fi
 }
 
 # Populate the nameref array with the selected platform's dotfiles.
@@ -832,6 +844,7 @@ step_packages() {
     if [[ "$PKG_MGR" == "pacman" ]]; then
         prompt_multi_select "PACMAN PACKAGES" PACMAN_TOOLS SEL_PACMAN_TOOLS check_pacman_tool
     elif [[ "$PKG_MGR" == "brew" ]]; then
+        load_brew_installed
         prompt_multi_select "HOMEBREW PACKAGES" BREW_TOOLS SEL_BREW_TOOLS check_brew_tool
     else
         prompt_multi_select "APT PACKAGES" APT_TOOLS SEL_APT_TOOLS check_apt_tool
@@ -1014,6 +1027,7 @@ step_execute() {
         # The entry name is the formula or cask, so no parsing of install_cmd (BSD grep has
         # no -P). Casks and formulae go in one call each; brew skips what is installed.
         local formulae=() casks=()
+        load_brew_installed
         for entry in "${BREW_TOOLS[@]}" "${BREW_EXTRA[@]}"; do
             IFS=':' read -r key _ _ install_cmd <<< "$entry"
             [[ "${SEL_BREW_TOOLS[$key]:-0}" == "1" || "${SEL_BREW_EXTRA[$key]:-0}" == "1" ]] || continue
@@ -1216,14 +1230,25 @@ cmd_status() {
 
     echo ""
     echo -e "  ${WHT}${BLD}Components:${RST}"
-    local components=(
-        "powerlevel10k:~/powerlevel10k"
-        "zsh-autosuggestions:~/.zsh/zsh-autosuggestions"
-        "zsh-syntax-highlighting:~/.zsh/zsh-syntax-highlighting"
+    # macOS keeps fonts in ~/Library/Fonts, and its .zshrc takes the zsh plugins from
+    # Homebrew first, then from ~/.zsh.
+    local font_dir="$HOME/.local/share/fonts" brew_share="" plugin
+    if [[ "$DETECTED_OS" == "macOS" ]]; then
+        font_dir="$HOME/Library/Fonts"
+        command -v brew &>/dev/null && brew_share="$(brew --prefix 2>/dev/null)/share"
+    fi
+    local components=("powerlevel10k:~/powerlevel10k")
+    for plugin in zsh-autosuggestions zsh-syntax-highlighting; do
+        if [[ -n "$brew_share" && -e "$brew_share/$plugin/$plugin.zsh" ]]; then
+            components+=("$plugin:$brew_share/$plugin")
+        else
+            components+=("$plugin:~/.zsh/$plugin")
+        fi
+    done
+    components+=(
         "tpm:~/.tmux/plugins/tpm"
         "lazyvim:~/.config/nvim"
-        "nerd-fonts:~/.local/share/fonts/JetBrainsMonoNerdFont-Regular.ttf"
-        "nerd-fonts (macOS):~/Library/Fonts/JetBrainsMonoNerdFont-Regular.ttf"
+        "nerd-fonts:$font_dir/JetBrainsMonoNerdFont-Regular.ttf"
     )
     for c in "${components[@]}"; do
         IFS=':' read -r name path <<< "$c"
@@ -1237,7 +1262,7 @@ cmd_status() {
 
     echo ""
     echo -e "  ${WHT}${BLD}Dotfiles:${RST}"
-    local dotfiles=(".zshrc" ".tmux.conf" ".p10k.zsh" ".ripgreprc" ".config/btop/btop.conf" ".config/fastfetch/config.jsonc" ".config/wezterm/wezterm.lua" ".config/starship.toml" ".local/bin/browser-pick")
+    local dotfiles=(".zshrc" ".zprofile" ".tmux.conf" ".p10k.zsh" ".ripgreprc" ".config/btop/btop.conf" ".config/fastfetch/config.jsonc" ".config/wezterm/wezterm.lua" ".config/starship.toml" ".local/bin/browser-pick")
     for f in "${dotfiles[@]}"; do
         local target="$HOME/$f"
         if [[ -L "$target" ]]; then
