@@ -410,7 +410,8 @@ table.insert(KEYMAP, wez('panes', 'Ctrl+Shift+Y',
   { en = 'Split horizontally running tmux (session main)', es = 'Dividir en horizontal con tmux (sesión main)' },
   'Y', 'CTRL|SHIFT', act.SplitHorizontal {
     domain = 'CurrentPaneDomain',
-    args = { 'tmux', 'new-session', '-A', '-s', 'main' },
+    -- Por la shell de login: abierto desde el Dock, WezTerm no tiene el PATH de Homebrew.
+    args = { '/bin/zsh', '-lc', 'exec tmux new-session -A -s main' },
   }))
 
 -- =========================================================

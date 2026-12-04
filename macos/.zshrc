@@ -156,6 +156,9 @@ unset _zsh_autosuggestions _zsh_syntax_highlighting
 unfunction _zsh_plugin
 export PATH="$HOME/.local/bin:$PATH"
 
+# Ripgrep reads ~/.ripgreprc (installed by setup.sh) only when this points at it
+export RIPGREP_CONFIG_PATH="$HOME/.ripgreprc"
+
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
 [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
